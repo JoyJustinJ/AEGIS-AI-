@@ -3,13 +3,14 @@ scripts/download_sen1floods11.py
 
 AEGIS AI — Sen1Floods11 v1.1 Controlled Acquisition Pipeline
 Implements:
+- Strict path component and object name validation
 - Secure, resolved path containment checks rejecting symlink/traversal escapes
-- Validation of every individual destination file path
-- Component-wise object count and size validation (S1Hand, LabelHand, JRCWaterHand, splits, metadata)
+- Exact manifest validation: approved prefixes, canonical split names, counts, sizes, checksums
 - Provenance tracking: retains name, size, md5Hash, crc32c, mediaLink, generation, and contentType
 - URL-encoded pagination query parameters
 - Resumable HTTP Range downloads with rigorous anchored Content-Range parsing
-- Rejection and reset upon receiving HTTP 200 on range requests
+- Generation matching header enforcement (x-goog-if-generation-match)
+- Safe response closure in try/finally blocks
 - Bounded retries with exponential backoff and jitter
 - Castagnoli CRC32C and MD5 cryptographic integrity verification
 - Atomic promotion from temporary .part files
@@ -26,13 +27,12 @@ import platform
 import random
 import re
 import struct
-import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any
 
 GCS_BUCKET = "sen1floods11"
 GCS_API_BASE = f"https://storage.googleapis.com/storage/v1/b/{GCS_BUCKET}/o"
@@ -47,11 +47,30 @@ TARGET_EXACT_FILES = [
     "v1.1/Sen1Floods11_Metadata.geojson",
 ]
 
+EXPECTED_SPLIT_FILENAMES = {
+    "v1.1/splits/flood_handlabeled/flood_bolivia_data.csv",
+    "v1.1/splits/flood_handlabeled/flood_train_data.csv",
+    "v1.1/splits/flood_handlabeled/flood_valid_data.csv",
+    "v1.1/splits/flood_handlabeled/flood_test_data.csv",
+}
+
 # Expected component counts and byte sizes (verified from GCS bucket inventory)
 EXPECTED_COMPONENTS = {
-    "S1Hand": {"prefix": "v1.1/data/flood_events/HandLabeled/S1Hand/", "count": 446, "size": 729495935},
-    "LabelHand": {"prefix": "v1.1/data/flood_events/HandLabeled/LabelHand/", "count": 446, "size": 2553880},
-    "JRCWaterHand": {"prefix": "v1.1/data/flood_events/HandLabeled/JRCWaterHand/", "count": 446, "size": 515103},
+    "S1Hand": {
+        "prefix": "v1.1/data/flood_events/HandLabeled/S1Hand/",
+        "count": 446,
+        "size": 729495935,
+    },
+    "LabelHand": {
+        "prefix": "v1.1/data/flood_events/HandLabeled/LabelHand/",
+        "count": 446,
+        "size": 2553880,
+    },
+    "JRCWaterHand": {
+        "prefix": "v1.1/data/flood_events/HandLabeled/JRCWaterHand/",
+        "count": 446,
+        "size": 515103,
+    },
     "splits": {"prefix": "v1.1/splits/flood_handlabeled/", "count": 4, "size": 24070},
     "metadata": {"prefix": "v1.1/Sen1Floods11_Metadata.geojson", "count": 1, "size": 14092},
 }
@@ -84,7 +103,59 @@ def get_authorized_base_dir() -> Path:
     return Path(r"C:\AEGIS-DATA")
 
 
-def validate_target_root(target_root: Optional[Path] = None) -> Path:
+def validate_object_name(name: str, check_approved_prefix: bool = True) -> None:
+    """
+    Validate a GCS object name against directory traversal, absolute paths,
+    control characters, backslashes, empty components, and non-approved prefixes.
+    """
+    if not isinstance(name, str):
+        raise TypeError(f"Object name must be a string, got {type(name).__name__}")
+
+    if not name or name.strip() == "":
+        raise ValueError("Object name cannot be empty")
+
+    # Reject null bytes and control characters (ASCII < 32 or DEL 127)
+    for ch in name:
+        code = ord(ch)
+        if code < 32 or code == 127:
+            raise ValueError(
+                f"Unsafe object name contains control character (ASCII {code}): {repr(name)}"
+            )
+
+    # Reject backslashes
+    if "\\" in name:
+        raise ValueError(f"Unsafe object name contains backslash: {repr(name)}")
+
+    # Reject leading or trailing slashes
+    if name.startswith("/"):
+        raise ValueError(f"Unsafe object name starts with leading slash: {repr(name)}")
+    if name.endswith("/"):
+        raise ValueError(f"Unsafe object name ends with trailing slash: {repr(name)}")
+
+    # Split into path components and strictly validate each component
+    components = name.split("/")
+    for comp in components:
+        if comp == "":
+            raise ValueError(f"Unsafe object name contains empty path component: {repr(name)}")
+        if comp == "." or comp == "..":
+            raise ValueError(
+                f"Unsafe object name: path traversal component '{comp}' in {repr(name)}"
+            )
+
+    # Reject Windows drive letters / colon syntax (e.g. C:, D:)
+    if ":" in name:
+        raise ValueError(f"Unsafe object name contains colon: {repr(name)}")
+
+    # Enforce approved component prefixes
+    if check_approved_prefix:
+        is_approved = any(name.startswith(p) for p in TARGET_PREFIXES) or (
+            name in TARGET_EXACT_FILES
+        )
+        if not is_approved:
+            raise ValueError(f"Object name does not match any approved prefix: {repr(name)}")
+
+
+def validate_target_root(target_root: Path | None = None) -> Path:
     """
     Validate target_root using resolved, path-aware containment checks.
     Rejects relative paths, paths outside AEGIS-DATA, and symlink escapes.
@@ -101,11 +172,11 @@ def validate_target_root(target_root: Optional[Path] = None) -> Path:
 
     try:
         resolved_target.relative_to(auth_base)
-    except ValueError:
+    except ValueError as err:
         raise ValueError(
             f"Security violation: Target path {target_root} (resolved to {resolved_target}) "
             f"is outside the authorized storage boundary {auth_base}."
-        )
+        ) from err
 
     return target_root
 
@@ -120,11 +191,11 @@ def validate_destination_path(dest_file: Path, target_root: Path) -> Path:
 
     try:
         resolved_dest.relative_to(resolved_root)
-    except ValueError:
+    except ValueError as err:
         raise ValueError(
             f"Security violation: Destination file {dest_file} (resolved to {resolved_dest}) "
             f"escapes target root {resolved_root}."
-        )
+        ) from err
 
     return dest_file
 
@@ -152,8 +223,8 @@ def compute_md5_b64(file_path: Path) -> str:
 def verify_file_integrity(
     file_path: Path,
     expected_size: int,
-    expected_md5: Optional[str] = None,
-    expected_crc32c: Optional[str] = None,
+    expected_md5: str | None = None,
+    expected_crc32c: str | None = None,
 ) -> bool:
     """
     Verify complete integrity of a local file against GCS metadata.
@@ -181,16 +252,37 @@ def verify_file_integrity(
     return True
 
 
-def fetch_remote_manifest(opener: Optional[Any] = None) -> List[Dict[str, Any]]:
+def _parse_gcs_api_item(item: dict[str, Any]) -> dict[str, Any]:
+    """
+    Normalize a raw GCS Storage JSON API v1 object resource at the HTTP boundary.
+    GCS encodes int64 'size' as a decimal JSON string; convert digit-only strings to int
+    while leaving non-string / malformed values to strict manifest validation.
+    """
+    if not isinstance(item, dict):
+        raise TypeError(f"GCS API item must be a dictionary, got {type(item).__name__}")
+    normalized = dict(item)
+    raw_size = normalized.get("size")
+    if isinstance(raw_size, str):
+        stripped = raw_size.strip()
+        if not stripped.isdigit():
+            raise ValueError(
+                f"Malformed GCS API string size '{raw_size}' for {normalized.get('name')}"
+            )
+        normalized["size"] = int(stripped)
+    return normalized
+
+
+def fetch_remote_manifest(opener: Any | None = None) -> list[dict[str, Any]]:
     """
     Query GCS Storage JSON API for all objects under TARGET_PREFIXES and TARGET_EXACT_FILES.
     Handles pagination with URL-encoded query parameters.
+    Normalizes GCS int64 string-encoded 'size' fields at the API ingestion boundary.
     Rejects unsafe object names, path traversals, and duplicate objects.
-    Validates manifest component counts and sizes.
+    Validates manifest component counts, sizes, hashes, and canonical split filenames.
     Retains generation and contentType for comprehensive provenance tracking.
     """
-    raw_items: List[Dict[str, Any]] = []
-    seen_names: Set[str] = set()
+    raw_items: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
     url_open_fn = opener.open if opener else urllib.request.urlopen
 
     for prefix in TARGET_PREFIXES:
@@ -211,7 +303,7 @@ def fetch_remote_manifest(opener: Optional[Any] = None) -> List[Dict[str, Any]]:
                     if name in seen_names:
                         raise ValueError(f"Duplicate object detected in GCS query: {name}")
                     seen_names.add(name)
-                    raw_items.append(item)
+                    raw_items.append(_parse_gcs_api_item(item))
 
             page_token = data.get("nextPageToken")
             if not page_token:
@@ -225,44 +317,99 @@ def fetch_remote_manifest(opener: Optional[Any] = None) -> List[Dict[str, Any]]:
             if name in seen_names:
                 raise ValueError(f"Duplicate object detected in GCS query: {name}")
             seen_names.add(name)
-            raw_items.append(item)
+            raw_items.append(_parse_gcs_api_item(item))
 
-    lean_manifest: List[Dict[str, Any]] = []
-    for item in raw_items:
-        name = item.get("name")
-        if not name:
-            raise ValueError("GCS manifest item missing required 'name' field")
-
-        # Reject path traversals, leading slashes, and backslashes
-        if ".." in name or name.startswith("/") or "\\" in name:
-            raise ValueError(f"Unsafe GCS object name detected: {name}")
-
-        is_approved = any(name.startswith(p) for p in TARGET_PREFIXES) or (name in TARGET_EXACT_FILES)
-        if not is_approved:
-            raise ValueError(f"Unauthorized object encountered in GCS query: {name}")
-
-        if "size" not in item:
-            raise ValueError(f"Manifest item missing 'size': {name}")
-        if "mediaLink" not in item:
-            raise ValueError(f"Manifest item missing 'mediaLink': {name}")
-
-        lean_manifest.append({
-            "name": name,
-            "size": int(item["size"]),
-            "md5Hash": item.get("md5Hash"),
-            "crc32c": item.get("crc32c"),
-            "mediaLink": item["mediaLink"],
-            "generation": str(item["generation"]) if item.get("generation") is not None else None,
-            "contentType": item.get("contentType"),
-        })
-
-    validate_manifest_components(lean_manifest)
-
-    return lean_manifest
+    return validate_manifest_components(raw_items)
 
 
-def validate_manifest_components(manifest: List[Dict[str, Any]]) -> None:
-    """Validate item counts and aggregate byte sizes by component."""
+def validate_manifest_item(item: dict[str, Any]) -> dict[str, Any]:
+    """
+    Strictly validate a manifest or download item:
+    - Verifies item is a dict with required fields:
+      name, size, mediaLink, md5Hash, crc32c, generation
+    - Validates object name against approved prefixes and exact files
+    - Enforces size is a genuine non-negative int (rejecting bool, float, str)
+    - Validates mediaLink is a non-empty string
+    - Validates md5Hash using strict base64 decoding and 16-byte length check
+    - Validates crc32c using strict base64 decoding and 4-byte length check
+    - Validates generation is present, non-boolean, and integer/numeric string
+    """
+    if not isinstance(item, dict):
+        raise TypeError(f"Manifest entry must be a dictionary, got {type(item).__name__}")
+
+    name = item.get("name")
+    if not name:
+        raise ValueError("Manifest item missing required 'name' field")
+
+    validate_object_name(name, check_approved_prefix=True)
+
+    if "size" not in item:
+        raise ValueError(f"Manifest item missing required 'size': {name}")
+    raw_size = item["size"]
+    if type(raw_size) is not int:
+        raise TypeError(
+            f"Manifest item 'size' must be a genuine non-negative integer, "
+            f"got {type(raw_size).__name__}: {name}"
+        )
+    if raw_size < 0:
+        raise ValueError(f"Manifest item 'size' cannot be negative: {raw_size} in {name}")
+
+    if "mediaLink" not in item or not isinstance(item["mediaLink"], str) or not item["mediaLink"]:
+        raise ValueError(f"Manifest item missing required 'mediaLink': {name}")
+    media_link = item["mediaLink"]
+
+    if "md5Hash" not in item or not isinstance(item["md5Hash"], str) or not item["md5Hash"]:
+        raise ValueError(f"Manifest item missing required 'md5Hash': {name}")
+    try:
+        decoded_md5 = base64.b64decode(item["md5Hash"], validate=True)
+    except Exception as err:
+        raise ValueError(f"Malformed md5Hash base64 for {name}: {err}") from err
+    if len(decoded_md5) != 16:
+        raise ValueError(
+            f"Invalid md5Hash decoded digest length ({len(decoded_md5)} != 16) for {name}"
+        )
+
+    if "crc32c" not in item or not isinstance(item["crc32c"], str) or not item["crc32c"]:
+        raise ValueError(f"Manifest item missing required 'crc32c': {name}")
+    try:
+        decoded_crc = base64.b64decode(item["crc32c"], validate=True)
+    except Exception as err:
+        raise ValueError(f"Malformed crc32c base64 for {name}: {err}") from err
+    if len(decoded_crc) != 4:
+        raise ValueError(
+            f"Invalid crc32c decoded digest length ({len(decoded_crc)} != 4) for {name}"
+        )
+
+    if "generation" not in item or item["generation"] is None:
+        raise ValueError(f"Manifest item missing required 'generation': {name}")
+    raw_gen = item["generation"]
+    if type(raw_gen) is not int and type(raw_gen) is not str:
+        raise TypeError(
+            f"Manifest generation must be int or str, got {type(raw_gen).__name__}: {name}"
+        )
+    gen_str = str(raw_gen).strip()
+    if not gen_str.isdigit():
+        raise ValueError(f"Malformed generation value '{raw_gen}' for {name}")
+
+    return {
+        "name": name,
+        "size": raw_size,
+        "md5Hash": item["md5Hash"],
+        "crc32c": item["crc32c"],
+        "mediaLink": media_link,
+        "generation": gen_str,
+        "contentType": item.get("contentType"),
+    }
+
+
+def validate_manifest_components(raw_manifest: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Strictly validate item metadata, object names, types, sizes, hashes, generations,
+    counts and aggregate byte sizes by component. Returns normalized lean manifest.
+    """
+    if not isinstance(raw_manifest, list):
+        raise TypeError(f"Manifest must be a list, got {type(raw_manifest).__name__}")
+
     component_stats = {
         "S1Hand": {"count": 0, "size": 0},
         "LabelHand": {"count": 0, "size": 0},
@@ -271,17 +418,21 @@ def validate_manifest_components(manifest: List[Dict[str, Any]]) -> None:
         "metadata": {"count": 0, "size": 0},
     }
 
-    seen_names: Set[str] = set()
-    for item in manifest:
+    seen_names: set[str] = set()
+    observed_split_names: set[str] = set()
+
+    lean_manifest: list[dict[str, Any]] = []
+
+    for raw_item in raw_manifest:
+        item = validate_manifest_item(raw_item)
         name = item["name"]
+        size = item["size"]
+
         if name in seen_names:
-            raise ValueError(f"Duplicate item in manifest validation: {name}")
+            raise ValueError(f"Duplicate item in manifest: {name}")
         seen_names.add(name)
 
-        if ".." in name or name.startswith("/") or "\\" in name:
-            raise ValueError(f"Unsafe object name in manifest validation: {name}")
-
-        size = item["size"]
+        # Tally components and track splits
         if name.startswith("v1.1/data/flood_events/HandLabeled/S1Hand/"):
             component_stats["S1Hand"]["count"] += 1
             component_stats["S1Hand"]["size"] += size
@@ -294,11 +445,19 @@ def validate_manifest_components(manifest: List[Dict[str, Any]]) -> None:
         elif name.startswith("v1.1/splits/flood_handlabeled/"):
             component_stats["splits"]["count"] += 1
             component_stats["splits"]["size"] += size
+            observed_split_names.add(name)
         elif name == "v1.1/Sen1Floods11_Metadata.geojson":
             component_stats["metadata"]["count"] += 1
             component_stats["metadata"]["size"] += size
-        else:
-            raise ValueError(f"Unexpected item in manifest: {name}")
+
+        lean_manifest.append(item)
+
+    # Validate canonical split filenames
+    if observed_split_names != EXPECTED_SPLIT_FILENAMES:
+        raise ValueError(
+            f"Split files in manifest do not match canonical set: "
+            f"expected {EXPECTED_SPLIT_FILENAMES}, got {observed_split_names}"
+        )
 
     for comp, exp in EXPECTED_COMPONENTS.items():
         actual = component_stats[comp]
@@ -308,23 +467,27 @@ def validate_manifest_components(manifest: List[Dict[str, Any]]) -> None:
                 f"size={exp['size']}; got count={actual['count']}, size={actual['size']}"
             )
 
+    return lean_manifest
+
 
 def download_single_object(
-    item: Dict[str, Any],
+    item: dict[str, Any],
     target_root: Path,
-    opener: Optional[Any] = None,
-    base_backoff: Optional[float] = None,
-) -> None:
+    opener: Any | None = None,
+    base_backoff: float | None = None,
+) -> dict[str, Any]:
     """
     Download a single GCS object with robust HTTP Range handling, status code validation,
     bounded retries, path containment checks, and atomic promotion.
+    Returns per-object acquisition audit dict.
     """
-    name = item["name"]
-    expected_size = int(item["size"])
-    expected_md5 = item.get("md5Hash")
-    expected_crc32c = item.get("crc32c")
-    generation = item.get("generation")
-    media_url = item["mediaLink"]
+    validated_item = validate_manifest_item(item)
+    name = validated_item["name"]
+    expected_size = validated_item["size"]
+    expected_md5 = validated_item["md5Hash"]
+    expected_crc32c = validated_item["crc32c"]
+    generation = validated_item["generation"]
+    media_url = validated_item["mediaLink"]
 
     rel_path = Path(name)
     if rel_path.parts[0] == "v1.1":
@@ -340,12 +503,18 @@ def download_single_object(
 
     # 1. Skip if destination file already exists and passes full cryptographic verification
     if verify_file_integrity(dest_file, expected_size, expected_md5, expected_crc32c):
-        return
+        return {
+            "name": name,
+            "status": "ALREADY_VERIFIED",
+            "size": expected_size,
+            "path": dest_file.relative_to(target_root).as_posix(),
+        }
 
     url_open_fn = opener.open if opener else urllib.request.urlopen
     effective_backoff = base_backoff if base_backoff is not None else BASE_BACKOFF
 
     for attempt in range(1, MAX_RETRIES + 1):
+        resp = None
         try:
             start_offset = 0
             if part_file.exists():
@@ -374,7 +543,6 @@ def download_single_object(
                     # Anchored regex matching exact syntax bytes START-END/TOTAL
                     match = re.match(r"^bytes\s+(\d+)-(\d+)/(\d+)$", content_range)
                     if not match:
-                        resp.close()
                         part_file.unlink(missing_ok=True)
                         raise ValueError(f"Malformed Content-Range header: {content_range}")
 
@@ -383,27 +551,31 @@ def download_single_object(
                     range_total = int(match.group(3))
 
                     if range_start != start_offset:
-                        resp.close()
                         part_file.unlink(missing_ok=True)
-                        raise ValueError(f"Content-Range start mismatch: requested {start_offset}, got {range_start}")
+                        raise ValueError(
+                            f"Content-Range start mismatch: "
+                            f"requested {start_offset}, got {range_start}"
+                        )
                     if range_total != expected_size:
-                        resp.close()
                         part_file.unlink(missing_ok=True)
-                        raise ValueError(f"Content-Range total mismatch: expected {expected_size}, got {range_total}")
+                        raise ValueError(
+                            f"Content-Range total mismatch: "
+                            f"expected {expected_size}, got {range_total}"
+                        )
                     if range_end != (expected_size - 1):
-                        resp.close()
                         part_file.unlink(missing_ok=True)
-                        raise ValueError(f"Content-Range end mismatch: expected {expected_size - 1}, got {range_end}")
+                        raise ValueError(
+                            f"Content-Range end mismatch: "
+                            f"expected {expected_size - 1}, got {range_end}"
+                        )
 
                     mode = "ab"
                     expected_incoming_bytes = expected_size - start_offset
                 else:
-                    resp.close()
-                    raise IOError(f"Unexpected HTTP status {status_code} for range request")
+                    raise OSError(f"Unexpected HTTP status {status_code} for range request")
             else:
                 if status_code != 200:
-                    resp.close()
-                    raise IOError(f"Unexpected HTTP status {status_code} for initial request")
+                    raise OSError(f"Unexpected HTTP status {status_code} for initial request")
                 mode = "wb"
                 expected_incoming_bytes = expected_size
 
@@ -412,36 +584,48 @@ def download_single_object(
                 while chunk := resp.read(CHUNK_SIZE):
                     f.write(chunk)
                     bytes_received += len(chunk)
-            resp.close()
 
             if bytes_received != expected_incoming_bytes:
                 if part_file.stat().st_size > expected_size:
                     part_file.unlink()
-                raise IOError(
-                    f"Byte count mismatch: expected {expected_incoming_bytes} bytes, received {bytes_received}"
+                raise OSError(
+                    f"Byte count mismatch: expected {expected_incoming_bytes} bytes, "
+                    f"received {bytes_received}"
                 )
 
             if part_file.stat().st_size != expected_size:
-                raise IOError(
-                    f"Final part size mismatch: expected {expected_size}, got {part_file.stat().st_size}"
+                raise OSError(
+                    f"Final part size mismatch: expected {expected_size}, "
+                    f"got {part_file.stat().st_size}"
                 )
 
             if not verify_file_integrity(part_file, expected_size, expected_md5, expected_crc32c):
                 part_file.unlink()
-                raise IOError(f"Integrity check failed for {part_file.name}. Corrupt file purged.")
+                raise OSError(f"Integrity check failed for {part_file.name}. Corrupt file purged.")
 
             os.replace(part_file, dest_file)
-            return
+            return {
+                "name": name,
+                "status": "DOWNLOADED_AND_VERIFIED",
+                "size": expected_size,
+                "path": dest_file.relative_to(target_root).as_posix(),
+                "attempts": attempt,
+            }
 
         except Exception as e:
             if attempt == MAX_RETRIES:
-                raise IOError(f"Failed to acquire {name} after {MAX_RETRIES} attempts: {e}")
+                raise OSError(f"Failed to acquire {name} after {MAX_RETRIES} attempts: {e}") from e
             if effective_backoff > 0:
                 sleep_time = effective_backoff * (2 ** (attempt - 1)) + random.uniform(0.01, 0.05)
                 time.sleep(sleep_time)
+        finally:
+            if resp is not None and hasattr(resp, "close"):
+                resp.close()
+
+    raise OSError(f"Exhausted retries for {name}")
 
 
-def run_acquisition(target_root: Optional[Path] = None) -> None:
+def run_acquisition(target_root: Path | None = None) -> None:
     """Execute complete controlled acquisition and write gcs_manifest.json."""
     validated_root = validate_target_root(target_root)
     validated_root.mkdir(parents=True, exist_ok=True)
@@ -460,21 +644,28 @@ def run_acquisition(target_root: Optional[Path] = None) -> None:
         json.dump(manifest, f, indent=2)
     print(f"Persisted lean manifest to {manifest_path} ({len(manifest)} items)")
 
-    print(f"Starting acquisition of 1,343 approved Sen1Floods11 v1.1 objects...")
+    print("Starting acquisition of 1,343 approved Sen1Floods11 v1.1 objects...")
     total_bytes = sum(item["size"] for item in manifest)
-    print(f"Total payload size: {total_bytes:,} bytes (~{total_bytes / (1024*1024):.2f} MiB)")
+    print(f"Total payload size: {total_bytes:,} bytes (~{total_bytes / (1024 * 1024):.2f} MiB)")
 
     completed_bytes = 0
+    acquisition_log = []
     for idx, item in enumerate(manifest, 1):
         name = item["name"]
         size = item["size"]
         print(f"[{idx}/1343] ({size:,} B) {name} ...", end="", flush=True)
-        download_single_object(item, validated_root)
+        res = download_single_object(item, validated_root)
+        acquisition_log.append(res)
         completed_bytes += size
         pct = (completed_bytes / total_bytes) * 100
         print(f" OK [{pct:.1f}%]")
 
-    print(f"\nAcquisition complete! All 1,343 items acquired and cryptographically verified.")
+    # Write acquisition log
+    acq_log_path = audit_dir / "acquisition_log.json"
+    with open(acq_log_path, "w", encoding="utf-8") as f:
+        json.dump(acquisition_log, f, indent=2)
+
+    print("\nAcquisition complete! All 1,343 items acquired and cryptographically verified.")
 
 
 if __name__ == "__main__":

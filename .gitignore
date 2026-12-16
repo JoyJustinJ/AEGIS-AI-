@@ -1,0 +1,143 @@
+# ==============================================================================
+# AEGIS AI — Root .gitignore
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. Python Virtual Environments
+# ------------------------------------------------------------------------------
+.venv/
+venv/
+ENV/
+env/
+env.bak/
+venv.bak/
+
+# ------------------------------------------------------------------------------
+# 2. Python Cache & Compilation Artifacts
+# ------------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.hypothesis/
+.mypy_cache/
+.ruff_cache/
+
+# ------------------------------------------------------------------------------
+# 3. Environment Variables & Secrets (RULE 8: Never commit credentials)
+# ------------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.cert
+secrets.json
+
+# ------------------------------------------------------------------------------
+# 4. Satellite Imagery, Raw Datasets & Geospatial Data
+# ------------------------------------------------------------------------------
+ai/datasets/raw/*
+!ai/datasets/raw/.gitkeep
+ai/datasets/processed/*
+!ai/datasets/processed/.gitkeep
+ai/datasets/cache/*
+!ai/datasets/cache/.gitkeep
+data/
+*.tif
+*.tiff
+*.geotiff
+*.img
+*.vrt
+*.h5
+*.hdf5
+*.nc
+*.tar
+*.tar.gz
+*.zip
+
+# GIS Vector temporary outputs
+*.shp
+*.shx
+*.dbf
+*.prj
+*.cpg
+*.gpkg-shm
+*.gpkg-wal
+
+# ------------------------------------------------------------------------------
+# 5. Model Weights, Checkpoints & Serialization Formats
+# ------------------------------------------------------------------------------
+ai/models/checkpoints/*
+!ai/models/checkpoints/.gitkeep
+checkpoints/*
+!checkpoints/.gitkeep
+weights/*
+!weights/.gitkeep
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+*.engine
+*.trt
+
+# ------------------------------------------------------------------------------
+# 6. Training Outputs, Logs & Experiment Tracking
+# ------------------------------------------------------------------------------
+ai/training/outputs/*
+!ai/training/outputs/.gitkeep
+logs/
+*.log
+runs/
+wandb/
+.tensorboard/
+
+# ------------------------------------------------------------------------------
+# 7. Distribution & Packaging Build Artifacts
+# ------------------------------------------------------------------------------
+dist/
+build/
+develop-eggs/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# ------------------------------------------------------------------------------
+# 8. Frontend & Node Modules
+# ------------------------------------------------------------------------------
+node_modules/
+apps/frontend/node_modules/
+apps/frontend/.next/
+apps/frontend/out/
+apps/frontend/.vercel/
+.npm
+.yarn/
+*.tsbuildinfo
+
+# ------------------------------------------------------------------------------
+# 9. IDE, OS & System Files
+# ------------------------------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+Thumbs.db
+Desktop.ini
+.DS_Store

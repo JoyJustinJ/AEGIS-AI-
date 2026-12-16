@@ -2,17 +2,19 @@
 scripts/verify_sen1floods11.py
 
 AEGIS AI — Comprehensive Sen1Floods11 v1.1 Dataset Audit & Profiler
-Audits 100% of all 446 hand-labeled chips across S1Hand, LabelHand, and JRCWaterHand (1,338 rasters).
+Audits 100% of 446 hand-labeled chips across S1Hand, LabelHand, JRCWaterHand (1,338 rasters).
 - Validates 12 GeoJSON metadata features (ID 1-12) and Colombia exception (val_chip=0).
 - Validates event-to-chip mapping including Mekong <-> Cambodia alias.
+- Performs independent reconciliation against gcs_manifest.json:
+  verifies every object exists, byte size, Castagnoli CRC32C, and MD5 hashes match manifest.
 - Performs 100% raster profile validation: shapes (512x512), band counts (S1:2, LBL:1, JRC:1),
-  dtypes (float32, int16/int32, uint8), CRS, transforms, bounds, and NoData metadata consistency.
+  dtypes (float32, int16/int32, uint8), CRS, transforms, bounds, and NoData consistency.
+- Robust NoData consistency tracking: distinguishes None baseline from uninitialized.
 - Evaluates raster validity masks via rasterio.read_masks() and numerical NoData checks.
-- Computes streaming SAR backscatter statistics over all valid, finite, masked pixels without unevidenced dB assumptions.
-- Implements bounded histogram percentile tracking with exact handling of underflow/overflow/empty data and right-edge boundary closure.
-- Generates 6 verification audit artifacts (plus validates 1 downloader artifact: gcs_manifest.json).
-- Implements strict 6-class event leakage taxonomy preventing misclassification of contaminated holdouts.
-- Tracks written artifacts dynamically and ensures any exception marks status as FAILED with unreached checks explicitly labeled.
+- Computes SAR statistics independently of label masks, and separately reports label-restricted.
+- Histogram safety: pre-classifies underflow/overflow before integer indexing to prevent overflow.
+- Atomic artifact writing with temporary files; dynamically tracks successfully written artifacts.
+- Distinguishes check statuses: PASSED, FAILED, and UNREACHED.
 """
 
 from __future__ import annotations
@@ -24,8 +26,9 @@ import json
 import math
 import os
 import platform
+import struct
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any
 
 import numpy as np
 import rasterio
@@ -62,6 +65,39 @@ EXPECTED_METADATA_LOCATIONS = {
     12: "Colombia",
 }
 
+# Precompute Castagnoli CRC32C lookup table (polynomial 0x1EDC6F41, reversed 0x82F63B78)
+CRC32C_POLY = 0x82F63B78
+CRC32C_TABLE = []
+for i in range(256):
+    crc = i
+    for _ in range(8):
+        crc = (crc >> 1) ^ CRC32C_POLY if (crc & 1) else (crc >> 1)
+    CRC32C_TABLE.append(crc)
+
+
+def compute_crc32c_b64(file_path: Path) -> str:
+    """Compute Castagnoli CRC32C of a file, returning big-endian 4-byte base64 string."""
+    import base64
+
+    crc = 0xFFFFFFFF
+    with open(file_path, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            for b in chunk:
+                crc = CRC32C_TABLE[(crc ^ b) & 0xFF] ^ (crc >> 8)
+    crc ^= 0xFFFFFFFF
+    return base64.b64encode(struct.pack(">I", crc)).decode("ascii")
+
+
+def compute_md5_b64(file_path: Path) -> str:
+    """Compute MD5 of a file, returning base64 encoded string."""
+    import base64
+
+    hasher = hashlib.md5()
+    with open(file_path, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            hasher.update(chunk)
+    return base64.b64encode(hasher.digest()).decode("ascii")
+
 
 def get_default_data_root() -> Path:
     """Return platform-aware default external data directory."""
@@ -77,7 +113,7 @@ def get_authorized_base_dir() -> Path:
     return Path(r"C:\AEGIS-DATA")
 
 
-def validate_data_root(data_root: Optional[Path] = None) -> Path:
+def validate_data_root(data_root: Path | None = None) -> Path:
     """
     Validate data_root using resolved, path-aware containment checks.
     Rejects relative paths, paths outside AEGIS-DATA, and symlink escapes.
@@ -94,11 +130,11 @@ def validate_data_root(data_root: Optional[Path] = None) -> Path:
 
     try:
         resolved_root.relative_to(auth_base)
-    except ValueError:
+    except ValueError as err:
         raise ValueError(
             f"Security violation: Target data root {data_root} (resolved to {resolved_root}) "
             f"is outside the authorized storage boundary {auth_base}."
-        )
+        ) from err
 
     return data_root
 
@@ -113,11 +149,11 @@ def validate_contained_path(file_path: Path, data_root: Path) -> Path:
 
     try:
         resolved_file.relative_to(resolved_root)
-    except ValueError:
+    except ValueError as err:
         raise ValueError(
             f"Security violation: File path {file_path} (resolved to {resolved_file}) "
             f"escapes data root {resolved_root}."
-        )
+        ) from err
     return file_path
 
 
@@ -133,7 +169,7 @@ def compute_sha256(file_path: Path) -> str:
 def classify_event_leakage(bolivia_cnt: int, train_cnt: int, valid_cnt: int, test_cnt: int) -> str:
     """
     Classify event partition status using the strict 6-class disaster intelligence taxonomy.
-    Guarantees that an event present in both Bolivia holdout and random splits is never classified as clean or isolated.
+    Prevents misclassifying holdouts contaminated by random splits as clean.
     """
     active_random = sum(1 for c in (train_cnt, valid_cnt, test_cnt) if c > 0)
     if bolivia_cnt > 0 and active_random == 0:
@@ -154,16 +190,17 @@ class StreamingBandStats:
     Computes exact streaming min, max, mean, and variance (Welford's algorithm)
     and histogram-based percentiles across all valid pixels without decimation.
     Bin resolution: 0.01 step spanning -60.0 to +30.0 (9,000 bins).
-    
-    Percentile Convention:
-    - Uses nearest rank index: k = ceil(P/100 * N) - 1 (0-indexed rank).
-    - If rank falls below histogram range (underflow), returns None with explicit bounded status.
-    - If rank falls above histogram range (overflow), returns None with explicit bounded status.
+
+    Safety:
+    - Pre-classifies values as underflow or overflow before computing integer bin indices.
+      Prevents integer overflow for extreme finite values.
     - Right-edge inclusive: Values exactly equal to bin_max are included in the final bin.
     - Strictly filters non-finite values (NaN, Inf) inside update().
     """
 
-    def __init__(self, name: str, bin_min: float = -60.0, bin_max: float = 30.0, bin_step: float = 0.01):
+    def __init__(
+        self, name: str, bin_min: float = -60.0, bin_max: float = 30.0, bin_step: float = 0.01
+    ):
         self.name = name
         self.bin_min = bin_min
         self.bin_max = bin_max
@@ -182,7 +219,6 @@ class StreamingBandStats:
     def update(self, arr: np.ndarray) -> None:
         """Update streaming statistics with valid finite values."""
         flat = arr.ravel()
-        # Strictly filter non-finite values
         finite_mask = np.isfinite(flat)
         valid_flat = flat[finite_mask]
 
@@ -196,10 +232,11 @@ class StreamingBandStats:
         if c_max > self.max_val:
             self.max_val = c_max
 
-        # Welford batch update
-        n_b = valid_flat.size
-        mean_b = float(np.mean(valid_flat))
-        m2_b = float(np.sum((valid_flat - mean_b) ** 2))
+        # Welford batch update using float64 precision to prevent float32 overflow
+        valid_flat64 = valid_flat.astype(np.float64)
+        n_b = valid_flat64.size
+        mean_b = float(np.mean(valid_flat64))
+        m2_b = float(np.sum((valid_flat64 - mean_b) ** 2))
 
         if self.count == 0:
             self.count = n_b
@@ -209,25 +246,27 @@ class StreamingBandStats:
             delta = mean_b - self.mean
             total_n = self.count + n_b
             self.mean += delta * n_b / total_n
-            self.M2 += m2_b + (delta ** 2) * (self.count * n_b / total_n)
+            self.M2 += m2_b + (delta**2) * (self.count * n_b / total_n)
             self.count = total_n
 
-        # Histogram percentile tracking (right-edge inclusive for bin_max)
-        bin_indices = np.floor((valid_flat - self.bin_min) / self.bin_step).astype(np.int64)
-        
-        # Include values exactly equal to bin_max in the last bin
-        at_max = (valid_flat == self.bin_max)
-        bin_indices[at_max] = self.num_bins - 1
-
-        under = (bin_indices < 0)
-        over = (bin_indices >= self.num_bins) & (~at_max)
+        # Safety: classify underflow and overflow BEFORE calculating integer bin indices
+        under = valid_flat < self.bin_min
+        over = valid_flat > self.bin_max
         in_range = (~under) & (~over)
 
         self.underflow_count += int(np.sum(under))
         self.overflow_count += int(np.sum(over))
-        np.add.at(self.hist, bin_indices[in_range], 1)
 
-    def finalize(self) -> Dict[str, Any]:
+        if np.any(in_range):
+            in_range_vals = valid_flat[in_range]
+            # Calculate bin index for in-range values
+            bin_indices = np.floor((in_range_vals - self.bin_min) / self.bin_step).astype(np.int64)
+            # Edge-case: value exactly equal to bin_max belongs in top bin (num_bins - 1)
+            bin_indices[bin_indices >= self.num_bins] = self.num_bins - 1
+            bin_indices[bin_indices < 0] = 0
+            np.add.at(self.hist, bin_indices, 1)
+
+    def finalize(self) -> dict[str, Any]:
         """Produce finalized metrics, safely handling empty arrays and bounds."""
         if self.count == 0:
             return {
@@ -254,7 +293,7 @@ class StreamingBandStats:
 
         std_val = math.sqrt(self.M2 / (self.count - 1)) if self.count > 1 else 0.0
 
-        def get_percentile(p: float) -> Tuple[Optional[float], str]:
+        def get_percentile(p: float) -> tuple[float | None, str]:
             # Nearest rank convention: rank index from 0 to count - 1
             rank = int(math.ceil((p / 100.0) * self.count)) - 1
             rank = max(0, min(rank, self.count - 1))
@@ -297,8 +336,8 @@ class StreamingBandStats:
                 "p99": p99_stat,
             },
             "percentile_method": (
-                "Approximate deterministic streaming histogram (bin width 0.01, range -60.0 to +30.0). "
-                "Nearest-rank convention. Values falling in underflow/overflow bins return None with explicit bounded status."
+                "Approximate deterministic streaming histogram (bin width 0.01, range -60 to +30). "
+                "Nearest-rank convention. Out-of-bound values return None with bounded status."
             ),
             "histogram_bounds": {
                 "bin_min": self.bin_min,
@@ -312,33 +351,36 @@ class StreamingBandStats:
 def validate_geojson_metadata(
     meta_path: Path,
     expected_total_val_chips: int = 446,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     Validate Sen1Floods11_Metadata.geojson features, IDs, types, and chip counts.
     Strictly verifies:
     - Top level is FeatureCollection with features list
     - Exactly 12 features representing total study regions
+    - Every feature is a dictionary with type == 'Feature' and dictionary 'properties'
     - Unique integer IDs 1 to 12 (strictly rejecting booleans)
-    - Non-negative chip counts for val_chip and train_chip
+    - Non-negative chip counts for val_chip and train_chip (rejecting booleans)
     - Finite numerical VH_thresh (rejecting booleans and inf/nan)
     - Required property names and types:
         location: str, ID: int, val_chip: int, train_chip: int,
         VH_thresh: (float, int), s1_date: str, orbit: str
     - Expected location names match IDs 1-12
-    - Colombia (ID 12) exception: val_chip == 0 (all 534 chips are weakly labeled)
+    - Colombia (ID 12) exception: val_chip == 0
     - Cambodia (ID 4) presence and val_chip >= 0
     - Total val_chip sum equals expected_total_val_chips (default 446)
     """
     if not meta_path.exists():
         raise FileNotFoundError(f"Missing metadata file: {meta_path}")
 
-    with open(meta_path, "r", encoding="utf-8") as f:
+    with open(meta_path, encoding="utf-8") as f:
         data = json.load(f)
 
     if not isinstance(data, dict):
         raise ValueError(f"GeoJSON root must be a JSON object, got {type(data).__name__}")
     if data.get("type") != "FeatureCollection":
-        raise ValueError(f"GeoJSON top-level type must be 'FeatureCollection', got '{data.get('type')}'")
+        raise ValueError(
+            f"GeoJSON top-level type must be 'FeatureCollection', got '{data.get('type')}'"
+        )
     if "features" not in data or not isinstance(data["features"], list):
         raise ValueError("GeoJSON must contain a 'features' array")
 
@@ -346,8 +388,8 @@ def validate_geojson_metadata(
     if len(features) != 12:
         raise ValueError(f"Expected exactly 12 features in metadata GeoJSON, got {len(features)}")
 
-    observed_ids: Set[int] = set()
-    metadata_events: Dict[str, Dict[str, Any]] = {}
+    observed_ids: set[int] = set()
+    metadata_events: dict[str, dict[str, Any]] = {}
     total_val_chips = 0
 
     required_types = {
@@ -359,25 +401,39 @@ def validate_geojson_metadata(
         "orbit": str,
     }
 
-    for feat in features:
-        props = feat.get("properties", {})
+    for idx, feat in enumerate(features, 1):
+        if not isinstance(feat, dict):
+            raise TypeError(
+                f"GeoJSON feature {idx} must be a dictionary, got {type(feat).__name__}"
+            )
+        if feat.get("type") != "Feature":
+            raise ValueError(
+                f"GeoJSON feature {idx} 'type' must be 'Feature', got '{feat.get('type')}'"
+            )
+        if "properties" not in feat or not isinstance(feat["properties"], dict):
+            raise ValueError(f"GeoJSON feature {idx} missing dictionary 'properties' field")
+
+        props = feat["properties"]
         for prop_name, exp_type in required_types.items():
             if prop_name not in props:
-                raise ValueError(f"Feature missing required property: '{prop_name}'")
+                raise ValueError(f"Feature {idx} missing required property: '{prop_name}'")
             val = props[prop_name]
-            # Strict rejection of boolean where int is required (bool is subclass of int)
             if exp_type is int and isinstance(val, bool):
                 raise TypeError(f"Property '{prop_name}' must be integer, got bool: {val}")
             if not isinstance(val, exp_type):
-                raise TypeError(
-                    f"Property '{prop_name}' has invalid type {type(val).__name__}, expected {exp_type.__name__}"
+                msg = (
+                    f"Property '{prop_name}' has invalid type {type(val).__name__}, "
+                    f"expected {exp_type.__name__}"
                 )
+                raise TypeError(msg)
 
         if "VH_thresh" not in props:
-            raise ValueError("Feature missing required property 'VH_thresh'")
+            raise ValueError(f"Feature {idx} missing required property 'VH_thresh'")
         vh_val = props["VH_thresh"]
         if isinstance(vh_val, bool) or not isinstance(vh_val, (float, int)):
-            raise TypeError(f"Property 'VH_thresh' must be float or int, got {type(vh_val).__name__}")
+            raise TypeError(
+                f"Property 'VH_thresh' must be float or int, got {type(vh_val).__name__}"
+            )
         if not math.isfinite(vh_val):
             raise ValueError(f"Property 'VH_thresh' must be finite, got {vh_val}")
 
@@ -424,15 +480,17 @@ def validate_geojson_metadata(
 
     # Validate total hand-labeled chips
     if total_val_chips != expected_total_val_chips:
-        raise ValueError(f"Sum of val_chip in metadata must be {expected_total_val_chips}, got {total_val_chips}")
+        raise ValueError(
+            f"Sum of val_chip in metadata must be {expected_total_val_chips}, got {total_val_chips}"
+        )
 
     return metadata_events
 
 
 def audit_splits(
     splits_dir: Path,
-    expected_split_manifests: Optional[Dict[str, int]] = None,
-) -> Tuple[Set[str], Dict[str, Dict[str, int]], List[Dict[str, str]]]:
+    expected_split_manifests: dict[str, int] | None = None,
+) -> tuple[set[str], dict[str, dict[str, int]], list[dict[str, str]]]:
     """
     Parse and strictly validate the 4 split manifests.
     Verifies schemas: no headers, 2 comma-separated columns, matching base IDs.
@@ -456,40 +514,50 @@ def audit_splits(
         if f.is_dir() or f.name not in split_manifests:
             raise ValueError(f"Unexpected file in splits directory: {f.name}")
 
-    all_chips: Set[str] = set()
-    event_counts: Dict[str, Dict[str, int]] = {}
-    parsed_records: List[Dict[str, str]] = []
+    all_chips: set[str] = set()
+    event_counts: dict[str, dict[str, int]] = {}
+    parsed_records: list[dict[str, str]] = []
 
     for manifest_name, expected_count in split_manifests.items():
         csv_path = splits_dir / manifest_name
         if not csv_path.exists():
             raise FileNotFoundError(f"Missing split CSV: {manifest_name}")
 
-        with open(csv_path, "r", encoding="utf-8") as f:
+        with open(csv_path, encoding="utf-8") as f:
             reader = csv.reader(f)
             rows = [r for r in reader if r]
 
         if len(rows) != expected_count:
-            raise ValueError(f"Manifest {manifest_name}: expected {expected_count} rows, got {len(rows)}")
+            raise ValueError(
+                f"Manifest {manifest_name}: expected {expected_count} rows, got {len(rows)}"
+            )
 
         for row_idx, row in enumerate(rows, 1):
             if len(row) != 2:
-                raise ValueError(f"{manifest_name} line {row_idx}: expected 2 columns, got {len(row)}")
+                raise ValueError(
+                    f"{manifest_name} line {row_idx}: expected 2 columns, got {len(row)}"
+                )
 
             s1_filename, lbl_filename = row[0].strip(), row[1].strip()
 
             if not s1_filename.endswith("_S1Hand.tif"):
-                raise ValueError(f"Malformed S1 filename '{s1_filename}' in {manifest_name}:{row_idx}")
+                raise ValueError(
+                    f"Malformed S1 filename '{s1_filename}' in {manifest_name}:{row_idx}"
+                )
             if not lbl_filename.endswith("_LabelHand.tif"):
-                raise ValueError(f"Malformed Label filename '{lbl_filename}' in {manifest_name}:{row_idx}")
+                raise ValueError(
+                    f"Malformed Label filename '{lbl_filename}' in {manifest_name}:{row_idx}"
+                )
 
-            s1_base = s1_filename[:-len("_S1Hand.tif")]
-            lbl_base = lbl_filename[:-len("_LabelHand.tif")]
+            s1_base = s1_filename[: -len("_S1Hand.tif")]
+            lbl_base = lbl_filename[: -len("_LabelHand.tif")]
 
             if s1_base != lbl_base:
-                raise ValueError(
-                    f"Row mismatch in {manifest_name}:{row_idx} - S1 '{s1_base}' != Label '{lbl_base}'"
+                msg = (
+                    f"Row mismatch in {manifest_name}:{row_idx} - "
+                    f"S1 '{s1_base}' != Label '{lbl_base}'"
                 )
+                raise ValueError(msg)
 
             chip_id = s1_base
             if chip_id in all_chips:
@@ -505,43 +573,377 @@ def audit_splits(
                 event_counts[geojson_event] = {m: 0 for m in split_manifests}
             event_counts[geojson_event][manifest_name] += 1
 
-            parsed_records.append({
-                "chip_id": chip_id,
-                "split": manifest_name,
-                "prefix": prefix,
-                "event": geojson_event,
-                "s1_file": s1_filename,
-                "lbl_file": lbl_filename,
-            })
+            parsed_records.append(
+                {
+                    "chip_id": chip_id,
+                    "split": manifest_name,
+                    "prefix": prefix,
+                    "event": geojson_event,
+                    "s1_file": s1_filename,
+                    "lbl_file": lbl_filename,
+                }
+            )
 
     if len(all_chips) != expected_total_chips:
-        raise ValueError(f"Expected {expected_total_chips} unique chips across splits, got {len(all_chips)}")
+        raise ValueError(
+            f"Expected {expected_total_chips} unique chips across splits, got {len(all_chips)}"
+        )
 
     return all_chips, event_counts, parsed_records
 
 
+EXPECTED_SPLIT_FILENAMES = {
+    "v1.1/splits/flood_handlabeled/flood_bolivia_data.csv",
+    "v1.1/splits/flood_handlabeled/flood_train_data.csv",
+    "v1.1/splits/flood_handlabeled/flood_valid_data.csv",
+    "v1.1/splits/flood_handlabeled/flood_test_data.csv",
+}
+
+
+def reconcile_gcs_manifest(
+    gcs_manifest_file: Path,
+    data_root: Path,
+    expected_chips: set[str] | None = None,
+    expected_split_manifests: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """
+    Independently reconcile local dataset against gcs_manifest.json:
+    - Verifies manifest completeness against approved selected inventory
+    - Reconciles manifest entries against chip IDs in split files and S1, Label, JRC files
+    - Validates expected component counts and exact split filenames
+    - Enforces strict manifest types: genuine non-negative integer size, valid base64 digests
+    - Rejects omitted entries, unexpected entries, duplicates, and missing local files
+    - Reconciles file existence, size, Castagnoli CRC32C, and MD5 against local disk
+    """
+    import base64
+
+    if not gcs_manifest_file.exists():
+        raise FileNotFoundError(f"Acquisition manifest missing: {gcs_manifest_file}")
+
+    with open(gcs_manifest_file, encoding="utf-8") as f:
+        manifest_items = json.load(f)
+
+    if not isinstance(manifest_items, list):
+        raise ValueError(
+            f"Acquisition manifest must be a JSON array, got {type(manifest_items).__name__}"
+        )
+
+    # Determine expected chips from split files if not explicitly provided
+    splits_dir = data_root / "splits" / "flood_handlabeled"
+    if expected_chips is None:
+        if splits_dir.exists():
+            expected_chips, _, _ = audit_splits(
+                splits_dir, expected_split_manifests=expected_split_manifests
+            )
+        else:
+            raise FileNotFoundError(
+                f"Splits directory missing for manifest reconciliation: {splits_dir}"
+            )
+
+    # Build canonical expected object inventory for the selected dataset
+    expected_objects: set[str] = set()
+    for cid in expected_chips:
+        expected_objects.add(f"v1.1/data/flood_events/HandLabeled/S1Hand/{cid}_S1Hand.tif")
+        expected_objects.add(f"v1.1/data/flood_events/HandLabeled/LabelHand/{cid}_LabelHand.tif")
+        expected_objects.add(
+            f"v1.1/data/flood_events/HandLabeled/JRCWaterHand/{cid}_JRCWaterHand.tif"
+        )
+
+    if expected_split_manifests is not None:
+        expected_split_names = {
+            f"v1.1/splits/flood_handlabeled/{sp}" for sp in expected_split_manifests
+        }
+    else:
+        expected_split_names = set(EXPECTED_SPLIT_FILENAMES)
+
+    expected_objects.update(expected_split_names)
+    expected_objects.add("v1.1/Sen1Floods11_Metadata.geojson")
+
+    seen_manifest_names: set[str] = set()
+    component_counts = {
+        "S1Hand": 0,
+        "LabelHand": 0,
+        "JRCWaterHand": 0,
+        "splits": 0,
+        "metadata": 0,
+    }
+    observed_split_names: set[str] = set()
+    verified_files = 0
+    total_manifest_bytes = 0
+
+    for item in manifest_items:
+        if not isinstance(item, dict):
+            raise TypeError("Manifest entry must be a dictionary")
+
+        name = item.get("name")
+        if not name:
+            raise ValueError("Manifest item missing 'name'")
+
+        # Validate name path components
+        if "\\" in name or name.startswith("/") or ".." in name:
+            raise ValueError(f"Unsafe object name in manifest: {name}")
+
+        parts = name.split("/")
+        for p in parts:
+            if p == "" or p == "." or p == "..":
+                raise ValueError(f"Unsafe path component in manifest item: {name}")
+
+        if name in seen_manifest_names:
+            raise ValueError(f"Duplicate object name in acquisition manifest: {name}")
+        seen_manifest_names.add(name)
+
+        if "size" not in item:
+            raise ValueError(f"Manifest entry missing 'size': {name}")
+        raw_size = item["size"]
+        if type(raw_size) is not int:
+            raise TypeError(
+                f"Manifest size must be a genuine non-negative integer, "
+                f"got {type(raw_size).__name__}: {name}"
+            )
+        if raw_size < 0:
+            raise ValueError(f"Negative size in manifest: {raw_size} in {name}")
+        exp_size = raw_size
+        total_manifest_bytes += exp_size
+
+        # Validate generation
+        if "generation" not in item or item["generation"] is None:
+            raise ValueError(f"Manifest entry missing required 'generation': {name}")
+        raw_gen = item["generation"]
+        if type(raw_gen) is not int and type(raw_gen) is not str:
+            raise TypeError(
+                f"Manifest generation must be int or str, got {type(raw_gen).__name__}: {name}"
+            )
+        gen_str = str(raw_gen).strip()
+        if not gen_str.isdigit():
+            raise ValueError(f"Malformed generation value '{raw_gen}' for {name}")
+
+        # Validate mediaLink
+        if (
+            "mediaLink" not in item
+            or not isinstance(item["mediaLink"], str)
+            or not item["mediaLink"]
+        ):
+            raise ValueError(f"Manifest entry missing required 'mediaLink': {name}")
+
+        # Validate md5Hash if present
+        exp_md5 = item.get("md5Hash")
+        if exp_md5 is not None:
+            if not isinstance(exp_md5, str) or not exp_md5:
+                raise ValueError(f"Invalid md5Hash for {name}")
+            try:
+                dec_md5 = base64.b64decode(exp_md5, validate=True)
+            except Exception as err:
+                raise ValueError(f"Malformed md5Hash base64 for {name}: {err}") from err
+            if len(dec_md5) != 16:
+                raise ValueError(f"Invalid md5Hash length ({len(dec_md5)} != 16) for {name}")
+
+        # Validate crc32c if present
+        exp_crc32c = item.get("crc32c")
+        if exp_crc32c is not None:
+            if not isinstance(exp_crc32c, str) or not exp_crc32c:
+                raise ValueError(f"Invalid crc32c for {name}")
+            try:
+                dec_crc = base64.b64decode(exp_crc32c, validate=True)
+            except Exception as err:
+                raise ValueError(f"Malformed crc32c base64 for {name}: {err}") from err
+            if len(dec_crc) != 4:
+                raise ValueError(f"Invalid crc32c length ({len(dec_crc)} != 4) for {name}")
+
+        # Tally components
+        if name.startswith("v1.1/data/flood_events/HandLabeled/S1Hand/"):
+            component_counts["S1Hand"] += 1
+        elif name.startswith("v1.1/data/flood_events/HandLabeled/LabelHand/"):
+            component_counts["LabelHand"] += 1
+        elif name.startswith("v1.1/data/flood_events/HandLabeled/JRCWaterHand/"):
+            component_counts["JRCWaterHand"] += 1
+        elif name.startswith("v1.1/splits/flood_handlabeled/"):
+            component_counts["splits"] += 1
+            observed_split_names.add(name)
+        elif name == "v1.1/Sen1Floods11_Metadata.geojson":
+            component_counts["metadata"] += 1
+
+        # Map GCS object name to local relative path
+        rel_path = Path(name)
+        if rel_path.parts[0] == "v1.1":
+            clean_rel = Path(*rel_path.parts[1:])
+        else:
+            clean_rel = rel_path
+
+        local_file = data_root / clean_rel
+        validate_contained_path(local_file, data_root)
+
+        if not local_file.exists():
+            raise FileNotFoundError(f"Manifest object missing locally on disk: {clean_rel}")
+
+        actual_size = local_file.stat().st_size
+        if actual_size != exp_size:
+            raise ValueError(
+                f"Local file size mismatch for {clean_rel}: manifest={exp_size}, disk={actual_size}"
+            )
+
+        if exp_crc32c:
+            actual_crc = compute_crc32c_b64(local_file)
+            if actual_crc != exp_crc32c:
+                raise ValueError(
+                    f"CRC32C mismatch for {clean_rel}: manifest={exp_crc32c}, disk={actual_crc}"
+                )
+
+        if exp_md5:
+            actual_md5 = compute_md5_b64(local_file)
+            if actual_md5 != exp_md5:
+                raise ValueError(
+                    f"MD5 mismatch for {clean_rel}: manifest={exp_md5}, disk={actual_md5}"
+                )
+
+        verified_files += 1
+
+    # Completeness verification: Check for omitted or unexpected entries
+    omitted = expected_objects - seen_manifest_names
+    if omitted:
+        sample_omitted = sorted(omitted)[:5]
+        raise ValueError(
+            f"Acquisition manifest incomplete: {len(omitted)} expected objects omitted "
+            f"(sample: {sample_omitted})"
+        )
+
+    unexpected = seen_manifest_names - expected_objects
+    if unexpected:
+        sample_unexpected = sorted(unexpected)[:5]
+        raise ValueError(
+            f"Acquisition manifest contains unexpected objects: {len(unexpected)} unexpected "
+            f"(sample: {sample_unexpected})"
+        )
+
+    # Component counts validation
+    exp_chip_count = len(expected_chips)
+    if component_counts["S1Hand"] != exp_chip_count:
+        raise ValueError(
+            f"S1Hand manifest count mismatch: expected {exp_chip_count}, "
+            f"got {component_counts['S1Hand']}"
+        )
+    if component_counts["LabelHand"] != exp_chip_count:
+        raise ValueError(
+            f"LabelHand manifest count mismatch: expected {exp_chip_count}, "
+            f"got {component_counts['LabelHand']}"
+        )
+    if component_counts["JRCWaterHand"] != exp_chip_count:
+        raise ValueError(
+            f"JRCWaterHand manifest count mismatch: expected {exp_chip_count}, "
+            f"got {component_counts['JRCWaterHand']}"
+        )
+    if component_counts["splits"] != len(expected_split_names):
+        raise ValueError(
+            f"Splits manifest count mismatch: expected {len(expected_split_names)}, "
+            f"got {component_counts['splits']}"
+        )
+    if component_counts["metadata"] != 1:
+        raise ValueError(
+            f"Metadata manifest count mismatch: expected 1, got {component_counts['metadata']}"
+        )
+
+    if observed_split_names != expected_split_names:
+        raise ValueError(
+            f"Split files in manifest do not match expected set: "
+            f"expected {expected_split_names}, got {observed_split_names}"
+        )
+
+    return {
+        "status": "PASSED",
+        "manifest_items_verified": verified_files,
+        "total_manifest_bytes": total_manifest_bytes,
+    }
+
+
+KNOWN_UPSTREAM_LABEL_NODATA_EXCEPTIONS: dict[str, float] = {
+    # Upstream Sen1Floods11 v1.1 GeoTIFF tag anomaly: nodata=0.0 masks valid class 0 (non-water).
+    # Raw GeoTIFF is kept immutable per AGENTS.md Rule 2; semantic -1/0/1 labels are preserved.
+    "Ghana_24858_LabelHand.tif": 0.0,
+}
+
+
+def is_nan_value(val: Any) -> bool:
+    """Safely check if val is a NaN float/numpy scalar without throwing exceptions."""
+    if val is None:
+        return False
+    if isinstance(val, (float, np.floating)):
+        return bool(np.isnan(val))
+    return False
+
+
+def serialize_nodata_value(val: Any) -> Any:
+    """Convert NoData metadata value into strict JSON-serializable representation."""
+    if val is None:
+        return None
+    if is_nan_value(val):
+        return "NaN"
+    if isinstance(val, np.generic):
+        return val.item()
+    return val
+
+
+def transforms_close(t1: Any, t2: Any, rel_tol: float = 1e-9, abs_tol: float = 1e-9) -> bool:
+    """Compare 6-element affine transforms within tight IEEE-754 ULP tolerance."""
+    c1 = tuple(t1)[:6]
+    c2 = tuple(t2)[:6]
+    if len(c1) != 6 or len(c2) != 6:
+        return False
+    return all(
+        math.isclose(a, b, rel_tol=rel_tol, abs_tol=abs_tol) for a, b in zip(c1, c2, strict=True)
+    )
+
+
+def bounds_close(b1: Any, b2: Any, rel_tol: float = 1e-9, abs_tol: float = 1e-9) -> bool:
+    """Compare 4-element bounding boxes within tight IEEE-754 ULP tolerance."""
+    c1 = tuple(b1)[:4]
+    c2 = tuple(b2)[:4]
+    if len(c1) != 4 or len(c2) != 4:
+        return False
+    return all(
+        math.isclose(a, b, rel_tol=rel_tol, abs_tol=abs_tol) for a, b in zip(c1, c2, strict=True)
+    )
+
+
+def compare_nodata_values(v1: Any, v2: Any) -> bool:
+    """Compare two NoData values properly handling None and NaN (Python & NumPy)."""
+    if v1 is None and v2 is None:
+        return True
+    if v1 is None or v2 is None:
+        return False
+    if is_nan_value(v1):
+        return is_nan_value(v2)
+    if is_nan_value(v2):
+        return False
+    try:
+        return bool(v1 == v2)
+    except Exception:
+        return False
+
+
 def run_full_raster_audit(
-    data_root: Optional[Path] = None,
-    expected_split_manifests: Optional[Dict[str, int]] = None,
-) -> Dict[str, Any]:
+    data_root: Path | None = None,
+    expected_split_manifests: dict[str, int] | None = None,
+) -> dict[str, Any]:
     """Execute complete census on rasters and generate verification audit artifacts."""
     validated_root = validate_data_root(data_root)
     audit_dir = validated_root / "audit"
     validate_contained_path(audit_dir, validated_root)
     audit_dir.mkdir(parents=True, exist_ok=True)
 
-    expected_chips_count = 446 if expected_split_manifests is None else sum(expected_split_manifests.values())
+    expected_chips_count = (
+        446 if expected_split_manifests is None else sum(expected_split_manifests.values())
+    )
 
-    timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    check_results: Dict[str, Any] = {
+    timestamp = datetime.datetime.now(datetime.UTC).isoformat()
+    check_results: dict[str, Any] = {
         "metadata_validation": "UNREACHED",
         "split_manifests": "UNREACHED",
+        "gcs_manifest_reconciliation": "UNREACHED",
         "file_structure_and_counts": "UNREACHED",
         "raster_census_and_profiles": "UNREACHED",
         "artifacts_generation": "UNREACHED",
     }
-    audit_errors: List[str] = []
-    written_artifacts: List[str] = []
+    audit_errors: list[str] = []
+    written_artifacts: list[str] = []
     overall_status = "FAILED"
 
     try:
@@ -567,7 +969,9 @@ def run_full_raster_audit(
             raise FileNotFoundError(f"Downloader manifest missing: {gcs_manifest_file}")
 
         # 1. Validate GeoJSON Metadata
-        metadata_events = validate_geojson_metadata(meta_file, expected_total_val_chips=expected_chips_count)
+        metadata_events = validate_geojson_metadata(
+            meta_file, expected_total_val_chips=expected_chips_count
+        )
         check_results["metadata_validation"] = {
             "status": "PASSED",
             "total_metadata_events": len(metadata_events),
@@ -575,13 +979,21 @@ def run_full_raster_audit(
         }
 
         # 2. Audit Split Manifests
-        split_chips, event_counts, split_records = audit_splits(splits_dir, expected_split_manifests=expected_split_manifests)
+        split_chips, event_counts, split_records = audit_splits(
+            splits_dir, expected_split_manifests=expected_split_manifests
+        )
         check_results["split_manifests"] = {
             "status": "PASSED",
             "unique_chips": len(split_chips),
-            "manifest_counts": {k: sum(event_counts[e][k] for e in event_counts) for k in [
-                "flood_bolivia_data.csv", "flood_train_data.csv", "flood_valid_data.csv", "flood_test_data.csv"
-            ]},
+            "manifest_counts": {
+                k: sum(event_counts[e][k] for e in event_counts)
+                for k in [
+                    "flood_bolivia_data.csv",
+                    "flood_train_data.csv",
+                    "flood_valid_data.csv",
+                    "flood_test_data.csv",
+                ]
+            },
         }
 
         # Validate that split chip counts match GeoJSON val_chip metadata
@@ -594,7 +1006,16 @@ def run_full_raster_audit(
                     f"GeoJSON val_chip ({exp_meta_chips}) for event '{ev}'"
                 )
 
-        # 3. Inspect File Counts & Validate No Unexpected Files on Disk
+        # 3. Independent GCS Manifest Reconciliation
+        recon_res = reconcile_gcs_manifest(
+            gcs_manifest_file,
+            validated_root,
+            expected_chips=split_chips,
+            expected_split_manifests=expected_split_manifests,
+        )
+        check_results["gcs_manifest_reconciliation"] = recon_res
+
+        # 4. Inspect File Counts & Validate No Unexpected Files on Disk
         s1_files = []
         for f in s1_dir.iterdir():
             if f.is_dir() or not f.name.endswith("_S1Hand.tif"):
@@ -613,41 +1034,61 @@ def run_full_raster_audit(
                 raise ValueError(f"Unexpected file in JRCWaterHand directory: {f.name}")
             jrc_files.append(f)
 
-        if len(s1_files) != expected_chips_count or len(lbl_files) != expected_chips_count or len(jrc_files) != expected_chips_count:
+        if (
+            len(s1_files) != expected_chips_count
+            or len(lbl_files) != expected_chips_count
+            or len(jrc_files) != expected_chips_count
+        ):
             raise ValueError(
                 f"File count mismatch: expected {expected_chips_count}, got S1={len(s1_files)}, "
                 f"Label={len(lbl_files)}, JRC={len(jrc_files)}"
             )
 
-        disk_s1_chips = {f.name[:-len("_S1Hand.tif")] for f in s1_files}
-        disk_lbl_chips = {f.name[:-len("_LabelHand.tif")] for f in lbl_files}
-        disk_jrc_chips = {f.name[:-len("_JRCWaterHand.tif")] for f in jrc_files}
+        disk_s1_chips = {f.name[: -len("_S1Hand.tif")] for f in s1_files}
+        disk_lbl_chips = {f.name[: -len("_LabelHand.tif")] for f in lbl_files}
+        disk_jrc_chips = {f.name[: -len("_JRCWaterHand.tif")] for f in jrc_files}
 
         if not (disk_s1_chips == disk_lbl_chips == disk_jrc_chips == split_chips):
-            raise ValueError("1-to-1 chip ID alignment mismatch between files on disk and split manifests.")
+            raise ValueError(
+                "1-to-1 chip ID alignment mismatch between files on disk and split manifests."
+            )
 
         check_results["file_structure_and_counts"] = {
             "status": "PASSED",
             "matched_chips": len(disk_s1_chips),
         }
 
-        # 4. 100% Census on Rasters & Profile Verification
+        # 5. 100% Census on Rasters & Profile Verification
         inventory_rows = []
         sha256_entries = []
 
         total_nodata_pixels = 0
         total_nonwater_pixels = 0
         total_water_pixels = 0
-        jrc_unique_values: Set[int] = set()
+        jrc_unique_values: set[int] = set()
 
-        vv_stats = StreamingBandStats("VV")
-        vh_stats = StreamingBandStats("VH")
+        # Independent dataset-wide SAR statistics (validity mask + nodata + isfinite)
+        vv_stats_all = StreamingBandStats("VV_dataset_wide")
+        vh_stats_all = StreamingBandStats("VH_dataset_wide")
+
+        # Label-restricted SAR statistics (ground-truth valid water/non-water pixels only)
+        vv_stats_labeled = StreamingBandStats("VV_label_restricted")
+        vh_stats_labeled = StreamingBandStats("VH_label_restricted")
 
         observed_s1_nodata = None
-        observed_lbl_nodata = None
-        observed_jrc_nodata = None
+        has_s1_nodata_baseline = False
 
-        print("Executing 100% census across all 446 chips (1,338 GeoTIFFs)...")
+        observed_lbl_nodata = None
+        has_lbl_nodata_baseline = False
+
+        observed_jrc_nodata = None
+        has_jrc_nodata_baseline = False
+
+        known_upstream_anomalies: list[dict[str, Any]] = []
+        s1_all_nan_chips: list[str] = []
+        s1_partial_nan_chips_count = 0
+
+        print("Executing 100% census across all chips...")
 
         for chip_id in sorted(list(disk_s1_chips)):
             s1_path = s1_dir / f"{chip_id}_S1Hand.tif"
@@ -658,53 +1099,114 @@ def run_full_raster_audit(
             validate_contained_path(lbl_path, validated_root)
             validate_contained_path(jrc_path, validated_root)
 
-            sha256_entries.append((compute_sha256(s1_path), s1_path.relative_to(validated_root).as_posix()))
-            sha256_entries.append((compute_sha256(lbl_path), lbl_path.relative_to(validated_root).as_posix()))
-            sha256_entries.append((compute_sha256(jrc_path), jrc_path.relative_to(validated_root).as_posix()))
+            sha256_entries.append(
+                (compute_sha256(s1_path), s1_path.relative_to(validated_root).as_posix())
+            )
+            sha256_entries.append(
+                (compute_sha256(lbl_path), lbl_path.relative_to(validated_root).as_posix())
+            )
+            sha256_entries.append(
+                (compute_sha256(jrc_path), jrc_path.relative_to(validated_root).as_posix())
+            )
 
-            with rasterio.open(s1_path) as src_s1, rasterio.open(lbl_path) as src_lbl, rasterio.open(jrc_path) as src_jrc:
+            with (
+                rasterio.open(s1_path) as src_s1,
+                rasterio.open(lbl_path) as src_lbl,
+                rasterio.open(jrc_path) as src_jrc,
+            ):
                 # Shape & Dimension
-                if src_s1.shape != (512, 512) or src_lbl.shape != (512, 512) or src_jrc.shape != (512, 512):
-                    raise ValueError(f"Shape error in chip {chip_id}: S1={src_s1.shape}, LBL={src_lbl.shape}, JRC={src_jrc.shape}")
+                if (
+                    src_s1.shape != (512, 512)
+                    or src_lbl.shape != (512, 512)
+                    or src_jrc.shape != (512, 512)
+                ):
+                    raise ValueError(
+                        f"Shape error in chip {chip_id}: "
+                        f"S1={src_s1.shape}, LBL={src_lbl.shape}, JRC={src_jrc.shape}"
+                    )
 
                 # Band counts & dtypes
                 if src_s1.count != 2 or src_s1.dtypes != ("float32", "float32"):
-                    raise ValueError(f"S1 band/dtype error in {s1_path.name}: count={src_s1.count}, dtypes={src_s1.dtypes}")
+                    raise ValueError(
+                        f"S1 band/dtype error in {s1_path.name}: "
+                        f"count={src_s1.count}, dtypes={src_s1.dtypes}"
+                    )
                 if src_lbl.count != 1 or src_lbl.dtypes[0] not in ("int16", "int32"):
-                    raise ValueError(f"Label band/dtype error in {lbl_path.name}: count={src_lbl.count}, dtypes={src_lbl.dtypes}")
+                    raise ValueError(
+                        f"Label band/dtype error in {lbl_path.name}: "
+                        f"count={src_lbl.count}, dtypes={src_lbl.dtypes}"
+                    )
                 if src_jrc.count != 1 or src_jrc.dtypes[0] != "uint8":
-                    raise ValueError(f"JRC band/dtype error in {jrc_path.name}: count={src_jrc.count}, dtypes={src_jrc.dtypes}")
+                    raise ValueError(
+                        f"JRC band/dtype error in {jrc_path.name}: "
+                        f"count={src_jrc.count}, dtypes={src_jrc.dtypes}"
+                    )
 
                 # CRS, transforms, bounds alignment
                 if src_s1.crs is None or src_lbl.crs is None or src_jrc.crs is None:
                     raise ValueError(f"Missing CRS in chip {chip_id}")
                 if not (src_s1.crs == src_lbl.crs == src_jrc.crs):
-                    raise ValueError(f"CRS mismatch in chip {chip_id}: S1={src_s1.crs}, LBL={src_lbl.crs}, JRC={src_jrc.crs}")
-                if not (src_s1.transform == src_lbl.transform == src_jrc.transform):
+                    raise ValueError(
+                        f"CRS mismatch in chip {chip_id}: "
+                        f"S1={src_s1.crs}, LBL={src_lbl.crs}, JRC={src_jrc.crs}"
+                    )
+                if not (
+                    transforms_close(src_s1.transform, src_lbl.transform)
+                    and transforms_close(src_s1.transform, src_jrc.transform)
+                ):
                     raise ValueError(f"Affine transform mismatch in chip {chip_id}")
-                if not (src_s1.bounds == src_lbl.bounds == src_jrc.bounds):
+                if not (
+                    bounds_close(src_s1.bounds, src_lbl.bounds)
+                    and bounds_close(src_s1.bounds, src_jrc.bounds)
+                ):
                     raise ValueError(f"Bounding box mismatch in chip {chip_id}")
 
-                # Consistency check for NoData metadata across all triplets
-                if observed_s1_nodata is None:
+                # Consistency check for NoData metadata across all triplets with boolean flags
+                if not has_s1_nodata_baseline:
                     observed_s1_nodata = src_s1.nodata
-                elif src_s1.nodata != observed_s1_nodata:
+                    has_s1_nodata_baseline = True
+                elif not compare_nodata_values(src_s1.nodata, observed_s1_nodata):
                     raise ValueError(
-                        f"Inconsistent S1 NoData metadata in {s1_path.name}: expected {observed_s1_nodata}, got {src_s1.nodata}"
+                        f"Inconsistent S1 NoData metadata in {s1_path.name}: "
+                        f"expected {observed_s1_nodata}, got {src_s1.nodata}"
                     )
 
-                if observed_lbl_nodata is None:
+                bypass_gdal_lbl_mask = False
+                if (
+                    lbl_path.name in KNOWN_UPSTREAM_LABEL_NODATA_EXCEPTIONS
+                    and compare_nodata_values(
+                        src_lbl.nodata, KNOWN_UPSTREAM_LABEL_NODATA_EXCEPTIONS[lbl_path.name]
+                    )
+                ):
+                    bypass_gdal_lbl_mask = True
+                    known_upstream_anomalies.append(
+                        {
+                            "chip_id": chip_id,
+                            "file": lbl_path.name,
+                            "observed_nodata": serialize_nodata_value(src_lbl.nodata),
+                            "expected_nodata": None,
+                            "handling": (
+                                "Raw file kept immutable; GDAL nodata=0.0 mask bypassed during "
+                                "audit to preserve semantic non-water class 0 pixels."
+                            ),
+                        }
+                    )
+                elif not has_lbl_nodata_baseline:
                     observed_lbl_nodata = src_lbl.nodata
-                elif src_lbl.nodata != observed_lbl_nodata:
+                    has_lbl_nodata_baseline = True
+                elif not compare_nodata_values(src_lbl.nodata, observed_lbl_nodata):
                     raise ValueError(
-                        f"Inconsistent Label NoData metadata in {lbl_path.name}: expected {observed_lbl_nodata}, got {src_lbl.nodata}"
+                        f"Inconsistent Label NoData metadata in {lbl_path.name}: "
+                        f"expected {observed_lbl_nodata}, got {src_lbl.nodata}"
                     )
 
-                if observed_jrc_nodata is None:
+                if not has_jrc_nodata_baseline:
                     observed_jrc_nodata = src_jrc.nodata
-                elif src_jrc.nodata != observed_jrc_nodata:
+                    has_jrc_nodata_baseline = True
+                elif not compare_nodata_values(src_jrc.nodata, observed_jrc_nodata):
                     raise ValueError(
-                        f"Inconsistent JRC NoData metadata in {jrc_path.name}: expected {observed_jrc_nodata}, got {src_jrc.nodata}"
+                        f"Inconsistent JRC NoData metadata in {jrc_path.name}: "
+                        f"expected {observed_jrc_nodata}, got {src_jrc.nodata}"
                     )
 
                 s1_vv = src_s1.read(1)
@@ -712,21 +1214,19 @@ def run_full_raster_audit(
                 lbl_data = src_lbl.read(1)
                 jrc_data = src_jrc.read(1)
 
-                # Read raster masks (0 indicates invalid/masked pixel, >0 indicates valid pixel)
+                # Read raster masks
                 s1_mask_b1 = src_s1.read_masks(1)
                 s1_mask_b2 = src_s1.read_masks(2)
-                lbl_mask = src_lbl.read_masks(1)
-                jrc_mask = src_jrc.read_masks(1)
+                if bypass_gdal_lbl_mask:
+                    lbl_mask = np.full(lbl_data.shape, 255, dtype=np.uint8)
+                else:
+                    lbl_mask = src_lbl.read_masks(1)
 
                 # Label semantics: must be strictly {-1, 0, 1}
                 lbl_uniques = set(np.unique(lbl_data).tolist())
                 if not lbl_uniques.issubset({-1, 0, 1}):
                     raise ValueError(f"Illegal values in {lbl_path.name}: {lbl_uniques}")
 
-                # Rigorous label pixel accounting respecting rasterio masks:
-                # Valid non-water: lbl_mask > 0 AND lbl_data == 0
-                # Valid water: lbl_mask > 0 AND lbl_data == 1
-                # NoData: lbl_mask == 0 OR lbl_data == -1
                 is_valid_nonwater = (lbl_mask > 0) & (lbl_data == 0)
                 is_valid_water = (lbl_mask > 0) & (lbl_data == 1)
                 is_nodata = (lbl_mask == 0) | (lbl_data == -1)
@@ -738,7 +1238,7 @@ def run_full_raster_audit(
                 if (c_nonwater + c_water + c_nodata) != 512 * 512:
                     raise ValueError(
                         f"Label pixel accounting mismatch for chip {chip_id}: "
-                        f"water={c_water}, nonwater={c_nonwater}, nodata={c_nodata}, total={c_nonwater+c_water+c_nodata}"
+                        f"water={c_water}, nonwater={c_nonwater}, nodata={c_nodata}"
                     )
 
                 total_nodata_pixels += c_nodata
@@ -748,47 +1248,60 @@ def run_full_raster_audit(
                 # Inspect JRC observed values
                 jrc_unique_values.update(np.unique(jrc_data).tolist())
 
-                # Comprehensive SAR validity mask:
-                # 1. Finite values (np.isfinite)
-                # 2. S1 rasterio read_masks (> 0 indicates valid data)
-                # 3. S1 metadata NoData (src_s1.nodata)
-                # 4. Label ground-truth valid data (lbl_mask > 0 and lbl_data != -1)
-                valid_mask = (
-                    np.isfinite(s1_vv) & np.isfinite(s1_vh)
-                    & (s1_mask_b1 > 0) & (s1_mask_b2 > 0)
-                    & (lbl_mask > 0) & (lbl_data != -1)
+                # 1. Independent SAR validity mask (independent of label availability)
+                sar_valid_mask = (
+                    np.isfinite(s1_vv) & np.isfinite(s1_vh) & (s1_mask_b1 > 0) & (s1_mask_b2 > 0)
                 )
                 if src_s1.nodata is not None:
-                    valid_mask &= (s1_vv != src_s1.nodata) & (s1_vh != src_s1.nodata)
+                    if math.isnan(src_s1.nodata):
+                        sar_valid_mask &= (~np.isnan(s1_vv)) & (~np.isnan(s1_vh))
+                    else:
+                        sar_valid_mask &= (s1_vv != src_s1.nodata) & (s1_vh != src_s1.nodata)
 
-                # Update streaming stats over valid finite pixels
-                if np.any(valid_mask):
-                    vv_stats.update(s1_vv[valid_mask])
-                    vh_stats.update(s1_vh[valid_mask])
+                if not np.any(sar_valid_mask):
+                    s1_all_nan_chips.append(chip_id)
+                else:
+                    if not np.all(sar_valid_mask):
+                        s1_partial_nan_chips_count += 1
+                    vv_stats_all.update(s1_vv[sar_valid_mask])
+                    vh_stats_all.update(s1_vh[sar_valid_mask])
+
+                # 2. Label-restricted SAR validity mask
+                label_valid_pixels = (lbl_mask > 0) & (lbl_data != -1)
+                labeled_sar_mask = sar_valid_mask & label_valid_pixels
+                if np.any(labeled_sar_mask):
+                    vv_stats_labeled.update(s1_vv[labeled_sar_mask])
+                    vh_stats_labeled.update(s1_vh[labeled_sar_mask])
 
                 prefix = chip_id.split("_")[0]
                 geojson_event = PREFIX_TO_GEOJSON.get(prefix, prefix)
 
-                inventory_rows.append({
-                    "chip_id": chip_id,
-                    "event": geojson_event,
-                    "crs": str(src_s1.crs),
-                    "bounds_west": src_s1.bounds.left,
-                    "bounds_south": src_s1.bounds.bottom,
-                    "bounds_east": src_s1.bounds.right,
-                    "bounds_north": src_s1.bounds.top,
-                    "nodata_pixels": c_nodata,
-                    "nonwater_pixels": c_nonwater,
-                    "water_pixels": c_water,
-                    "s1_file": s1_path.name,
-                    "lbl_file": lbl_path.name,
-                    "jrc_file": jrc_path.name,
-                })
+                inventory_rows.append(
+                    {
+                        "chip_id": chip_id,
+                        "event": geojson_event,
+                        "crs": str(src_s1.crs),
+                        "bounds_west": src_s1.bounds.left,
+                        "bounds_south": src_s1.bounds.bottom,
+                        "bounds_east": src_s1.bounds.right,
+                        "bounds_north": src_s1.bounds.top,
+                        "nodata_pixels": c_nodata,
+                        "nonwater_pixels": c_nonwater,
+                        "water_pixels": c_water,
+                        "s1_file": s1_path.name,
+                        "lbl_file": lbl_path.name,
+                        "jrc_file": jrc_path.name,
+                    }
+                )
 
         for split_file in sorted(list(splits_dir.glob("*.csv"))):
             validate_contained_path(split_file, validated_root)
-            sha256_entries.append((compute_sha256(split_file), split_file.relative_to(validated_root).as_posix()))
-        sha256_entries.append((compute_sha256(meta_file), meta_file.relative_to(validated_root).as_posix()))
+            sha256_entries.append(
+                (compute_sha256(split_file), split_file.relative_to(validated_root).as_posix())
+            )
+        sha256_entries.append(
+            (compute_sha256(meta_file), meta_file.relative_to(validated_root).as_posix())
+        )
 
         total_pixels = expected_chips_count * 512 * 512
         valid_pixels = total_nonwater_pixels + total_water_pixels
@@ -798,89 +1311,174 @@ def run_full_raster_audit(
             "rasters_audited": expected_chips_count * 3,
             "total_pixels": total_pixels,
             "valid_pixels": valid_pixels,
-            "water_fraction_of_valid": total_water_pixels / valid_pixels if valid_pixels > 0 else 0.0,
+            "water_fraction_of_valid": total_water_pixels / valid_pixels
+            if valid_pixels > 0
+            else 0.0,
             "jrc_unique_values_observed": sorted(list(jrc_unique_values)),
-            "s1_nodata_metadata": observed_s1_nodata,
-            "label_nodata_metadata": observed_lbl_nodata,
-            "jrc_nodata_metadata": observed_jrc_nodata,
+            "s1_nodata_metadata": serialize_nodata_value(observed_s1_nodata),
+            "label_nodata_metadata": serialize_nodata_value(observed_lbl_nodata),
+            "jrc_nodata_metadata": serialize_nodata_value(observed_jrc_nodata),
+            "s1_all_nan_chips": s1_all_nan_chips,
+            "s1_partial_nan_chips_count": s1_partial_nan_chips_count,
+            "known_upstream_anomalies": known_upstream_anomalies,
         }
 
-        # 5. Generate Verification Artifacts
+        # 6. Generate Verification Artifacts atomically via .tmp promotion
         # Verification Artifact 1: checksums.sha256
         sha256_path = audit_dir / "checksums.sha256"
         validate_contained_path(sha256_path, validated_root)
-        with open(sha256_path, "w", encoding="utf-8") as f:
-            for digest, rel_p in sorted(sha256_entries):
-                f.write(f"{digest}  {rel_p}\n")
-        written_artifacts.append("audit/checksums.sha256")
+        tmp_sha = sha256_path.with_suffix(".tmp")
+        try:
+            with open(tmp_sha, "w", encoding="utf-8") as f:
+                for digest, rel_p in sorted(sha256_entries):
+                    f.write(f"{digest}  {rel_p}\n")
+            os.replace(tmp_sha, sha256_path)
+            written_artifacts.append("audit/checksums.sha256")
+        except Exception:
+            if tmp_sha.exists():
+                tmp_sha.unlink(missing_ok=True)
+            raise
 
         # Verification Artifact 2: raster_inventory.csv
         inventory_path = audit_dir / "raster_inventory.csv"
         validate_contained_path(inventory_path, validated_root)
-        with open(inventory_path, "w", newline="", encoding="utf-8") as f:
-            fieldnames = [
-                "chip_id", "event", "crs", "bounds_west", "bounds_south", "bounds_east", "bounds_north",
-                "nodata_pixels", "nonwater_pixels", "water_pixels", "s1_file", "lbl_file", "jrc_file"
-            ]
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
-            writer.writeheader()
-            writer.writerows(inventory_rows)
-        written_artifacts.append("audit/raster_inventory.csv")
+        tmp_inv = inventory_path.with_suffix(".tmp")
+        try:
+            with open(tmp_inv, "w", newline="", encoding="utf-8") as f:
+                fieldnames = [
+                    "chip_id",
+                    "event",
+                    "crs",
+                    "bounds_west",
+                    "bounds_south",
+                    "bounds_east",
+                    "bounds_north",
+                    "nodata_pixels",
+                    "nonwater_pixels",
+                    "water_pixels",
+                    "s1_file",
+                    "lbl_file",
+                    "jrc_file",
+                ]
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(inventory_rows)
+            os.replace(tmp_inv, inventory_path)
+            written_artifacts.append("audit/raster_inventory.csv")
+        except Exception:
+            if tmp_inv.exists():
+                tmp_inv.unlink(missing_ok=True)
+            raise
 
         # Verification Artifact 3: event_distribution.csv
         event_dist_path = audit_dir / "event_distribution.csv"
         validate_contained_path(event_dist_path, validated_root)
-        with open(event_dist_path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow([
-                "event", "bolivia_holdout", "train", "valid", "test", "total_chips",
-                "event_leakage_classification"
-            ])
-            for ev, counts in sorted(event_counts.items()):
-                b_cnt = counts.get("flood_bolivia_data.csv", 0)
-                tr_cnt = counts.get("flood_train_data.csv", 0)
-                va_cnt = counts.get("flood_valid_data.csv", 0)
-                te_cnt = counts.get("flood_test_data.csv", 0)
-                tot = b_cnt + tr_cnt + va_cnt + te_cnt
-                leakage_class = classify_event_leakage(b_cnt, tr_cnt, va_cnt, te_cnt)
-                writer.writerow([ev, b_cnt, tr_cnt, va_cnt, te_cnt, tot, leakage_class])
-        written_artifacts.append("audit/event_distribution.csv")
+        tmp_event = event_dist_path.with_suffix(".tmp")
+        try:
+            with open(tmp_event, "w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(
+                    [
+                        "event",
+                        "bolivia_holdout",
+                        "train",
+                        "valid",
+                        "test",
+                        "total_chips",
+                        "event_leakage_classification",
+                    ]
+                )
+                for ev, counts in sorted(event_counts.items()):
+                    b_cnt = counts.get("flood_bolivia_data.csv", 0)
+                    tr_cnt = counts.get("flood_train_data.csv", 0)
+                    va_cnt = counts.get("flood_valid_data.csv", 0)
+                    te_cnt = counts.get("flood_test_data.csv", 0)
+                    tot = b_cnt + tr_cnt + va_cnt + te_cnt
+                    leakage_class = classify_event_leakage(b_cnt, tr_cnt, va_cnt, te_cnt)
+                    writer.writerow([ev, b_cnt, tr_cnt, va_cnt, te_cnt, tot, leakage_class])
+            os.replace(tmp_event, event_dist_path)
+            written_artifacts.append("audit/event_distribution.csv")
+        except Exception:
+            if tmp_event.exists():
+                tmp_event.unlink(missing_ok=True)
+            raise
 
         # Verification Artifact 4: label_distribution.csv
         label_dist_path = audit_dir / "label_distribution.csv"
         validate_contained_path(label_dist_path, validated_root)
-        with open(label_dist_path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow(["category", "pixel_count", "percentage_of_total", "percentage_of_valid"])
-            writer.writerow(["NoData (-1)", total_nodata_pixels, f"{total_nodata_pixels/total_pixels*100:.2f}%", "N/A"])
-            writer.writerow([
-                "Non-water (0)", total_nonwater_pixels,
-                f"{total_nonwater_pixels/total_pixels*100:.2f}%",
-                f"{total_nonwater_pixels/valid_pixels*100:.2f}%" if valid_pixels > 0 else "0.00%"
-            ])
-            writer.writerow([
-                "Water (1)", total_water_pixels,
-                f"{total_water_pixels/total_pixels*100:.2f}%",
-                f"{total_water_pixels/valid_pixels*100:.2f}%" if valid_pixels > 0 else "0.00%"
-            ])
-            writer.writerow(["Total Pixels", total_pixels, "100.00%", "N/A"])
-        written_artifacts.append("audit/label_distribution.csv")
+        tmp_label = label_dist_path.with_suffix(".tmp")
+        try:
+            with open(tmp_label, "w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(
+                    ["category", "pixel_count", "percentage_of_total", "percentage_of_valid"]
+                )
+                writer.writerow(
+                    [
+                        "NoData (-1)",
+                        total_nodata_pixels,
+                        f"{total_nodata_pixels / total_pixels * 100:.2f}%",
+                        "N/A",
+                    ]
+                )
+                writer.writerow(
+                    [
+                        "Non-water (0)",
+                        total_nonwater_pixels,
+                        f"{total_nonwater_pixels / total_pixels * 100:.2f}%",
+                        f"{total_nonwater_pixels / valid_pixels * 100:.2f}%"
+                        if valid_pixels > 0
+                        else "0.00%",
+                    ]
+                )
+                writer.writerow(
+                    [
+                        "Water (1)",
+                        total_water_pixels,
+                        f"{total_water_pixels / total_pixels * 100:.2f}%",
+                        f"{total_water_pixels / valid_pixels * 100:.2f}%"
+                        if valid_pixels > 0
+                        else "0.00%",
+                    ]
+                )
+                writer.writerow(["Total Pixels", total_pixels, "100.00%", "N/A"])
+            os.replace(tmp_label, label_dist_path)
+            written_artifacts.append("audit/label_distribution.csv")
+        except Exception:
+            if tmp_label.exists():
+                tmp_label.unlink(missing_ok=True)
+            raise
 
         # Verification Artifact 5: sar_band_statistics.json
         sar_stats_data = {
-            "band_1_VV": vv_stats.finalize(),
-            "band_2_VH": vh_stats.finalize(),
+            "dataset_wide_sar_statistics": {
+                "description": "Calculated over all valid finite SAR pixels.",
+                "band_1_VV": vv_stats_all.finalize(),
+                "band_2_VH": vh_stats_all.finalize(),
+            },
+            "label_restricted_sar_statistics": {
+                "description": "Calculated over SAR pixels strictly inside valid areas.",
+                "band_1_VV": vv_stats_labeled.finalize(),
+                "band_2_VH": vh_stats_labeled.finalize(),
+            },
             "value_representation_documentation": {
                 "observed_dtype": "float32",
-                "observed_nodata_metadata": str(observed_s1_nodata),
-                "notes": "Statistics calculated over 100% of finite, non-NoData, non-masked pixels. Values represent raw backscatter intensity values as encoded in Sen1Floods11 v1.1 Float32 GeoTIFFs.",
+                "observed_nodata_metadata": str(serialize_nodata_value(observed_s1_nodata)),
+                "notes": "Statistics represent raw backscatter intensity values.",
             },
         }
         sar_stats_path = audit_dir / "sar_band_statistics.json"
         validate_contained_path(sar_stats_path, validated_root)
-        with open(sar_stats_path, "w", encoding="utf-8") as f:
-            json.dump(sar_stats_data, f, indent=2)
-        written_artifacts.append("audit/sar_band_statistics.json")
+        tmp_sar = sar_stats_path.with_suffix(".tmp")
+        try:
+            with open(tmp_sar, "w", encoding="utf-8") as f:
+                json.dump(sar_stats_data, f, indent=2, allow_nan=False)
+            os.replace(tmp_sar, sar_stats_path)
+            written_artifacts.append("audit/sar_band_statistics.json")
+        except Exception:
+            if tmp_sar.exists():
+                tmp_sar.unlink(missing_ok=True)
+            raise
 
         check_results["artifacts_generation"] = {
             "status": "PASSED",
@@ -894,6 +1492,7 @@ def run_full_raster_audit(
         audit_errors.append(str(exc))
 
     # Verification Artifact 6: verification_report.json
+    # Only list artifacts that were successfully written and promoted.
     report_data = {
         "status": overall_status,
         "timestamp_utc": timestamp,
@@ -901,21 +1500,34 @@ def run_full_raster_audit(
         "checks": check_results,
         "errors": audit_errors,
         "audit_artifacts_inventory": {
-            "acquisition_artifacts": [
-                "audit/gcs_manifest.json"
-            ],
-            "verification_artifacts": written_artifacts + ["audit/verification_report.json"],
+            "acquisition_artifacts": ["audit/gcs_manifest.json"],
+            "verification_artifacts": list(written_artifacts),
         },
     }
 
+    report_path = audit_dir / "verification_report.json"
+    tmp_rep = report_path.with_suffix(".tmp")
     try:
-        report_path = audit_dir / "verification_report.json"
         validate_contained_path(report_path, validated_root)
-        with open(report_path, "w", encoding="utf-8") as f:
-            json.dump(report_data, f, indent=2)
+        # Attempt to write the report including itself in verification_artifacts upon success
+        report_data_on_disk = dict(report_data)
+        report_data_on_disk["audit_artifacts_inventory"] = {
+            "acquisition_artifacts": ["audit/gcs_manifest.json"],
+            "verification_artifacts": list(written_artifacts) + ["audit/verification_report.json"],
+        }
+        with open(tmp_rep, "w", encoding="utf-8") as f:
+            json.dump(report_data_on_disk, f, indent=2, allow_nan=False)
+        os.replace(tmp_rep, report_path)
+        written_artifacts.append("audit/verification_report.json")
+        report_data["audit_artifacts_inventory"]["verification_artifacts"] = list(written_artifacts)
     except Exception as write_err:
+        if tmp_rep.exists():
+            tmp_rep.unlink(missing_ok=True)
         report_data["status"] = "FAILED"
-        report_data["errors"].append(f"Fatal error writing verification report artifact: {write_err}")
+        report_data["errors"].append(
+            f"Fatal error writing verification report artifact: {write_err}"
+        )
+        report_data["audit_artifacts_inventory"]["verification_artifacts"] = list(written_artifacts)
 
     return report_data
 
